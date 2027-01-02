@@ -19,7 +19,9 @@
 
 ## Completion cleanup — required
 
-- After validation and successful deployment, delete generated build/test directories, temporary worktrees, fixtures, benchmark binaries and obsolete runtime copies, including disposable `.build`, `build` and `target` outputs. Do not accumulate a new dated environment for every task.
+- Track every temporary file and directory created by the task, including those created by tools and subagents. Before finishing any task, remove them all, even if no build or deployment took place or the work failed or was cancelled. Use cleanup handlers for operations that can be interrupted.
+- Include stray files in shared temporary directories, scratch scripts, logs, downloads, partial files, test fixtures, temporary worktrees, benchmark binaries, disposable `.build`, `build` and `target` outputs, staging directories and obsolete runtime copies. In shared locations, remove only items owned by this task. Preserve requested deliverables and the persistent resources listed below.
+- Verify that all tracked temporary paths are gone. If a file or directory is still in use, release any task-owned handles and retry. Report the exact path and reason for anything that could not be removed safely.
 - Retain concise commands, results, revisions and hashes in a small diagnostics report. Keep at most one necessary, verified rollback backup outside temporary build directories.
 - Preserve source code and Git history, model weights, user data/profiles, installed runtimes, and required SDKs/dependencies. Review dirty or unmerged worktrees before removing their outputs.
 - Resolve every deletion target and verify that it remains inside the intended workspace. Never recurse through junctions, symlinks or other reparse points into another directory or drive; defer targets still in use.
