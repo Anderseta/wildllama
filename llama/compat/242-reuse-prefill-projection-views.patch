@@ -1,0 +1,284 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5be3d85..6306d1f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4812,8 +4812,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return true;
+     }
+ 
+-    const auto cached = [&](int64_t e, int64_t last) {
+-        return lctx->moe_cache->copy_experts(backend, src, dst, e, last);
++    const auto transfer_runs = [&](const std::vector<int32_t> & selected, auto upload) {
++        if (selected.empty()) { return; }
++        const auto view = lctx->moe_cache ? lctx->moe_cache->lookup_projection(backend, src)
++                                          : llama_moe_cache::projection_view{};
++        llama_moe_route_plan::projected_runs(selected, src->ne[2], src->nb[2], ggml_nbytes(src),
++            view.slots, [&](int32_t slot, int64_t e, int64_t n) {
++                lctx->moe_cache->copy_experts(backend, view.bank, dst, slot, e, n);
++            }, upload);
+     };
+     auto * cache = lctx->model.ram_cache.get();
+     if (lctx->cparams.ctx_other && (!cache || !cache->contains(src))) {
+@@ -4897,28 +4903,29 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+                 if (registered && lctx->moe_cache->copy_prompt(backend, src, dst, selected)) {
+                     return true;
+                 }
+-                std::vector<llama_model_ram_range> ranges;
+-                llama_moe_route_plan::runs(selected, src->ne[2], src->nb[2], ggml_nbytes(src),
+-                    lctx->moe_cache != nullptr, cached, [&](size_t offset, size_t size) {
+-                        ranges.push_back({ src, offset, size });
+-                    });
+-                // Includes host preparation and any wait for pinned upload slots.
+-                llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+                 if (batch_upload) {
+                     std::vector<llama_model_ram_copy> copies;
+-                    copies.reserve(ranges.size());
+-                    for (const auto & range : ranges) {
+-                        copies.push_back({ src, dst, range.offset, range.offset, range.size });
+-                    }
++                    transfer_runs(selected, [&](size_t offset, size_t size) {
++                        copies.push_back({src, dst, offset, offset, size});
++                    });
+                     // The consuming split is submitted on the same backend.
+                     // CUDA orders its reads behind the copies, and the cache
+                     // keeps pinned source slots owned until their events finish.
++                    llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+                     if (cache->copy_batch(backend, copies, ordered, false, registered)) { return true; }
++                    for (const auto & copy : copies) {
++                        cache->copy(backend, src, dst, copy.src_offset, copy.dst_offset, copy.size);
++                    }
+                 } else {
++                    std::vector<llama_model_ram_range> ranges;
++                    transfer_runs(selected, [&](size_t offset, size_t size) {
++                        ranges.push_back({src, offset, size});
++                    });
++                    llama_moe_wait_sample::scope transfer(lctx->moe_wait_current, llama_moe_wait::managed_fill);
+                     cache->prefetch(ranges);
+-                }
+-                for (const auto & range : ranges) {
+-                    cache->copy(backend, src, dst, range.offset, range.offset, range.size);
++                    for (const auto & range : ranges) {
++                        cache->copy(backend, src, dst, range.offset, range.offset, range.size);
++                    }
+                 }
+             } else { cache->copy(backend, src, dst, 0, 0, ggml_nbytes(src)); }
+             return true;
+@@ -4960,10 +4967,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         ++lctx->moe_wait_current->route_reuses;
+     }
+ 
+-    llama_moe_route_plan::runs(st.selected, src->ne[2], src->nb[2], ggml_nbytes(src),
+-        lctx->moe_cache != nullptr, cached, [&](size_t offset, size_t size) {
+-            ggml_backend_tensor_set_async(backend, dst, static_cast<const uint8_t *>(src->data) + offset, offset, size);
+-        });
++    transfer_runs(st.selected, [&](size_t offset, size_t size) {
++        ggml_backend_tensor_set_async(backend, dst, static_cast<const uint8_t *>(src->data) + offset, offset, size);
++    });
+     return true;
+ }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 6621d93..c7791dd 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1738,7 +1738,7 @@ struct llama_moe_cache::impl {
+         return it != bindings.end() ? it->second.cached : nullptr;
+     }
+ 
+-    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
++    projection_view lookup_projection(ggml_backend_t backend, const ggml_tensor * w) {
+         auto it = bindings.find(w);
+         // A repeated pass can still read the original device bank. Only
+         // accept a full, zero-offset alias with exactly the same layout.
+@@ -1748,18 +1748,18 @@ struct llama_moe_cache::impl {
+             it = bindings.find(w->view_src);
+         }
+         if (it == bindings.end()) {
+-            return 0;
++            return {};
+         }
+         const binding & b = it->second;
+         group & g = groups[layers[b.il].ig];
+         if (backend != devices[g.id].backend) {
+-            return 0;
++            return {};
+         }
+         if (g.compact) {
+             // This ordinary prefill graph only reads cached weights. Collect
+             // the live device tags once for all runs of the three projections.
+             // No looped layers or host prediction are admitted to this layout.
+-            if (!evaluation) { return 0; }
++            if (!evaluation) { return {}; }
+             if (g.snapshot_eval != evaluation) {
+                 // The headers form one strided table. Pay one fence per bank,
+                 // independent of the number of layers or selected experts.
+@@ -1775,19 +1775,13 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
+-        // large batches only read the cache, so the experts used in generation stay in it
+-        const int32_t * slots = g.slru.slot_map[b.il];
+-        if (slots == nullptr || slots[e] < 0) {
+-            return 0;
+-        }
+-        int64_t n = 1;
+-        while (e + n <= last && slots[e + n] == slots[e] + n) {
+-            n++;
+-        }
++        return {g.slru.slot_map[b.il], g.banks[b.ip]};
++    }
+ 
+-        ggml_tensor * bank = g.banks[b.ip];
++    void copy_experts(ggml_backend_t backend, ggml_tensor * bank, ggml_tensor * dst,
++                      int32_t slot, int64_t e, int64_t n) {
+         ggml_reset(ctx_views.get());
+-        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
++        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slot*bank->nb[2]);
+         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+         ggml_backend_view_init(src_view);
+         ggml_backend_view_init(dst_view);
+@@ -1796,8 +1790,6 @@ struct llama_moe_cache::impl {
+         stats_copy.hits  += n;
+         stats_copy.bytes += ggml_nbytes(src_view);
+         if (wait_sample) { wait_sample->gpu_copied += n; }
+-
+-        return n;
+     }
+ 
+     // A short normal-cache graph keeps the gate/up and down projections in one
+@@ -2518,8 +2510,13 @@ bool llama_moe_cache::copy_prompt(ggml_backend_t backend, const ggml_tensor * w,
+     return true;
+ }
+ 
+-int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+-    return pimpl->copy_experts(backend, w, dst, e, last);
++llama_moe_cache::projection_view llama_moe_cache::lookup_projection(ggml_backend_t backend, const ggml_tensor * w) {
++    return pimpl->lookup_projection(backend, w);
++}
++
++void llama_moe_cache::copy_experts(ggml_backend_t backend, ggml_tensor * bank, ggml_tensor * dst,
++                                   int32_t slot, int64_t e, int64_t n) {
++    pimpl->copy_experts(backend, bank, dst, slot, e, n);
+ }
+ 
+ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 6416a56..7c89690 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -73,9 +73,15 @@ public:
+     bool copy_prompt(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
+                      const std::vector<int32_t> & selected);
+ 
+-    // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+-    // returns the number of experts copied, 0 if expert e is not in the cache
+-    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
++    // Large batches read a stable slot map. Borrow it only for the synchronous
++    // planning of a single projection, after any prompt priming has finished.
++    struct projection_view {
++        const int32_t * slots = nullptr;
++        ggml_tensor * bank = nullptr;
++    };
++    projection_view lookup_projection(ggml_backend_t backend, const ggml_tensor * w);
++    void copy_experts(ggml_backend_t backend, ggml_tensor * bank, ggml_tensor * dst,
++                      int32_t slot, int64_t e, int64_t n);
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
+diff --git a/src/llama-moe-route-plan.h b/src/llama-moe-route-plan.h
+index 6232ca2..bc0b21a 100644
+--- a/src/llama-moe-route-plan.h
++++ b/src/llama-moe-route-plan.h
+@@ -165,4 +165,20 @@ void runs(const std::vector<int32_t> & ids, int64_t experts, size_t stride, size
+     }
+ }
+ 
++// A device run must be consecutive in both the destination and the cache.
++// Misses never leave the planner. The original runs() retains bounds checks
++// and includes the required MMQ lookahead even on a trailing cache hit.
++template<typename Copy, typename Upload>
++void projected_runs(const std::vector<int32_t> & ids, int64_t experts, size_t stride, size_t total,
++                    const int32_t * slots, Copy copy, Upload upload) {
++    runs(ids, experts, stride, total, slots != nullptr, [&](int64_t e, int64_t last) -> int64_t {
++        const int32_t slot = slots[e];
++        if (slot < 0) { return 0; }
++        int64_t n = 1;
++        while (e + n <= last && slots[e + n] == slot + n) { ++n; }
++        copy(slot, e, n);
++        return n;
++    }, upload);
++}
++
+ } // namespace llama_moe_route_plan
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+index 2321b41..12ad59d 100644
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -13,6 +13,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
+@@ -245,6 +246,51 @@ void route_plans() {
+     require(pads == 2, "cache hit lost MMQ padding");
+ }
+ 
++void projection_runs() {
++    std::mt19937 rng(1430);
++    for (size_t trial = 0; trial < 5000; ++trial) {
++        const int32_t count = int32_t(1 + rng() % 513);
++        const size_t stride = 1 + rng() % 2048;
++        const size_t total = (count - 1) * stride + 1 + rng() % stride;
++        std::vector<int32_t> selected, slots(count, -1);
++        for (int32_t i = 0; i < count; ++i) {
++            if (trial % 4 == 0 || rng() % 3) { selected.push_back(i); }
++            if (trial % 5 == 1 || (trial % 5 >= 2 && rng() % 2)) {
++                slots[i] = trial % 5 == 2 ? count - i - 1 : i;
++            }
++        }
++        const bool enabled = trial % 7 != 0;
++        using events = std::vector<std::array<size_t, 4>>;
++        events reference, actual;
++        const auto upload = [](events & out) {
++            return [&out](size_t off, size_t bytes) { out.push_back({0, off, bytes, 0}); };
++        };
++        llama_moe_route_plan::runs(selected, count, stride, total, enabled,
++            [&](int64_t e, int64_t last) -> int64_t {
++                if (slots.at(e) < 0) { return 0; }
++                int64_t n = 1;
++                while (e + n <= last && slots.at(e+n) == slots.at(e) + n) { ++n; }
++                reference.push_back({1, size_t(slots.at(e)), size_t(e), size_t(n)});
++                return n;
++            }, upload(reference));
++        llama_moe_route_plan::projected_runs(selected, count, stride, total, enabled ? slots.data() : nullptr,
++            [&](int32_t slot, int64_t e, int64_t n) {
++                actual.push_back({1, size_t(slot), size_t(e), size_t(n)});
++            }, upload(actual));
++        require(actual == reference, "projection transfer order, length or padding changed");
++    }
++    for (const auto & ids : std::vector<std::vector<int32_t>>{{-1, 1}, {0, 2}}) {
++        const int32_t slots[] = {1, 0};
++        try {
++            llama_moe_route_plan::projected_runs(ids, 2, 32, 64, slots,
++                [](int32_t, int64_t, int64_t) { throw std::logic_error("copy before validation"); },
++                [](size_t, size_t) { throw std::logic_error("upload before validation"); });
++            throw std::logic_error("invalid shared expert ID accepted");
++        } catch (const llama_moe_route_plan::error &) {}
++    }
++    std::puts("PASS 5000 projection plans and shared bounds");
++}
++
+ void ready_upload_packets() {
+     struct page { bool resident; };
+     ggml_tensor banks[2] {}, src {};
+@@ -676,6 +722,7 @@ int main(int argc, char ** argv) {
+         boundaries();
+         upload_ring_lifetime();
+         route_plans();
++        projection_runs();
+         ready_upload_packets();
+         staged_packets();
+         first_demand_ranges();

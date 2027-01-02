@@ -1,0 +1,165 @@
+diff --git a/src/llama-model-ram.cpp b/src/llama-model-ram.cpp
+index cc5dd6c..fd9dc1b 100644
+--- a/src/llama-model-ram.cpp
++++ b/src/llama-model-ram.cpp
+@@ -66,6 +66,27 @@ size_t checked_add(size_t a, size_t b) {
+ }
+ size_t round_up(size_t n, size_t a) { return checked_add(n, a - 1) / a * a; }
+ 
++// With all weights locked, no page changes state. The highest unsigned
++// row also checks negative int32 IDs, and determines the furthest byte read.
++// Use memcpy so a padded view need not start at an aligned address.
++uint32_t resident_max_id(const uint8_t * data, const ggml_tensor * ids) {
++    const bool packed = ids->nb[1] == size_t(ids->ne[0]) * sizeof(uint32_t);
++    const size_t rows = packed ? 1 : size_t(ids->ne[1]);
++    const size_t width = packed ? size_t(ids->ne[0]) * size_t(ids->ne[1]) : size_t(ids->ne[0]);
++    uint32_t result = 0;
++    for (size_t i = 0; i < rows; ++i) {
++        const auto * row = data + i * ids->nb[1];
++        uint32_t high = 0;
++        for (size_t j = 0; j < width; ++j) {
++            uint32_t id;
++            std::memcpy(&id, row + j * sizeof(id), sizeof(id));
++            high = std::max(high, id);
++        }
++        result = std::max(result, high);
++    }
++    return result;
++}
++
+ struct reader {
+     const size_t size;
+ #ifdef _WIN32
+@@ -555,6 +576,7 @@ struct llama_model_ram_cache::impl {
+     const ggml_tensor * route_indices = nullptr;
+     std::vector<uint8_t> route_snapshot;
+     std::vector<int32_t> route_first_touches;
++    uint32_t route_max_id = UINT32_MAX;
+ 
+     int64_t clock() const { return diagnostics || trace_wait ? ggml_time_us() : 0; }
+     void elapsed(int64_t start, int64_t & total) {
+@@ -1941,6 +1963,7 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                     if (reuse) {
+                         p.route_indices = ids;
+                         p.route_first_touches.clear();
++                        p.route_max_id = UINT32_MAX;
+                     }
+                 } else if (reuse && p.wait_sample) {
+                     ++p.wait_sample->route_reuses;
+@@ -1950,7 +1973,25 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+                 const size_t row_bytes = node->op == GGML_OP_MUL_MAT_ID ? 0 : ggml_row_size(t->type, t->ne[0]);
+                 // Only the set of host pages is shared. The actual graph still
+                 // consumes the original, ordered per-token routing tensor.
+-                const int64_t bank = expert_bias ? t->ne[1] : t->ne[2];
++                const bool rows = node->op == GGML_OP_GET_ROWS;
++                const int64_t bank = (rows || expert_bias) ? t->ne[1] : t->ne[2];
++                if (p.fully_resident && ids->nb[0] == sizeof(int32_t) && ids->ne[2] == 1 &&
++                        ids->ne[0] > 0 && ids->ne[1] > 0 && (ids->ne[0] >= 8 || ids->ne[1] > 1) &&
++                        (!rows || (ids->ne[1] == 1 && t->ne[2] > 0 && t->ne[3] > 0))) {
++                    // A route can be shared by several projections. Reuse just
++                    // its maximum, never a tensor's extent or alias bounds.
++                    const uint32_t high = reuse && p.route_max_id != UINT32_MAX
++                        ? p.route_max_id : resident_max_id(index_bytes, ids);
++                    const size_t stride = t->nb[rows || expert_bias ? 1 : 2];
++                    if (high <= INT32_MAX && int64_t(high) < bank && stride && high <= SIZE_MAX / stride) {
++                        if (reuse) { p.route_max_id = high; }
++                        const size_t offset = size_t(high) * stride;
++                        p.range(needed, *region, t, offset, rows || expert_bias ? row_bytes :
++                            llama_moe_route_plan::span(expert_bytes, stride, offset, 1, false));
++                        continue;
++                    }
++                    // Preserve the scalar diagnostics for invalid indices.
++                }
+                 if (reuse && (expert_bias || node->op == GGML_OP_MUL_MAT_ID) &&
+                     ids->ne[2] == 1 && bank > 0 && bank <= int64_t(llama_moe_route_plan::compact_limit) &&
+                     ggml_nelements(ids) >= 64) {
+@@ -1993,7 +2034,13 @@ bool llama_model_ram_cache::prepare(ggml_tensor * node) {
+         }
+         p.ensure(needed, false, {}, true);
+         return true;
+-    } catch (const std::exception & e) { p.last_error = e.what(); LLAMA_LOG_ERROR("%s\n", e.what()); return false; }
++    } catch (const std::exception & e) {
++        // A failed validation can leave an incomplete first-touch list.
++        p.route_indices = nullptr;
++        p.last_error = e.what();
++        LLAMA_LOG_ERROR("%s\n", e.what());
++        return false;
++    }
+ }
+ void llama_model_ram_cache::load_device_tensor(ggml_tensor * tensor, uint16_t file, size_t offset) {
+     auto & p = *pimpl;
+diff --git a/tests/test-moe-copy-plan.cpp b/tests/test-moe-copy-plan.cpp
+index 12ad59d..095d4ae 100644
+--- a/tests/test-moe-copy-plan.cpp
++++ b/tests/test-moe-copy-plan.cpp
+@@ -482,6 +482,62 @@ void queued_resident_fixture(const std::filesystem::path & path, const std::vect
+     }
+ }
+ 
++void resident_indices(llama_model_ram_cache & cache, ggml_tensor * embedding, ggml_tensor * expert) {
++    ggml_context_ptr ctx(ggml_init({3*ggml_tensor_overhead(), nullptr, true}));
++    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 8192);
++    alignas(128) std::array<int32_t, 8192> indices;
++    for (size_t i = 0; i < indices.size(); ++i) { indices[i] = int32_t(i * 123 % 1025); }
++    ggml_backend_buffer_ptr buffer(ggml_backend_cpu_buffer_from_ptr(indices.data(), indices.size()*4));
++    ids->buffer = buffer.get();
++    ids->data = indices.data();
++    ggml_tensor node{};
++    node.op = GGML_OP_GET_ROWS;
++    node.src[0] = embedding;
++    node.src[1] = ids;
++    require(cache.prepare(&node), "valid resident gather");
++    const auto saved = indices[341];
++    for (int32_t bad : {-1, INT32_MIN, 1025, INT32_MAX}) {
++        indices[341] = bad;
++        require(!cache.prepare(&node) && std::strstr(cache.error(), "invalid row index"), "invalid resident row");
++    }
++    indices[341] = saved;
++    // A shifted alias remains valid for some rows. Only the selected bytes
++    // have to fit, including the highest row even if it is in the middle.
++    ggml_tensor alias = *embedding;
++    alias.data = static_cast<uint8_t *>(embedding->data) + embedding->nb[1];
++    node.src[0] = &alias;
++    std::fill(indices.begin(), indices.end(), 0);
++    indices[7] = 1023;
++    require(cache.prepare(&node), "bounded resident alias rejected");
++    indices[7] = 1024;
++    require(!cache.prepare(&node) && std::strstr(cache.error(), "tensor bounds"), "resident alias overflow");
++
++    // A top-8 argsort view has gaps containing invalid sentinel values.
++    auto * view = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, 512);
++    view->buffer = buffer.get();
++    view->data = indices.data();
++    view->nb[1] = 16*sizeof(int32_t);
++    std::fill(indices.begin(), indices.end(), -1);
++    for (size_t i = 0; i < 512; ++i) { std::fill_n(indices.begin() + i*16, 8, 0); }
++    indices[16 * 509 + 3] = 1;
++    node.op = GGML_OP_MUL_MAT_ID;
++    node.src[0] = expert;
++    node.src[1] = nullptr;
++    node.src[2] = view;
++    cache.begin_evaluation(nullptr, true);
++    require(cache.prepare(&node), "padded resident route");
++    ggml_tensor smaller = *expert;
++    smaller.ne[2] = 1;
++    node.src[0] = &smaller;
++    require(!cache.prepare(&node), "shared maximum reused outside a smaller projection");
++    indices[16 * 509 + 3] = 0;
++    require(cache.prepare(&node), "corrected route did not recover after error");
++    cache.end_evaluation();
++    indices[16 * 11 + 2] = -1;
++    require(!cache.prepare(&node), "negative expert ID accepted in resident route");
++    std::puts("PASS resident gathers, aliases, shared and strided routes");
++}
++
+ void resident_fixture(const std::filesystem::path & path, const std::vector<uint8_t> & raw, ggml_backend_t backend) {
+     constexpr size_t page = 64*1024;
+     llama_files files;
+@@ -518,6 +574,7 @@ void resident_fixture(const std::filesystem::path & path, const std::vector<uint
+                 "resident budget or alias");
+         require(std::memcmp(expert->data,raw.data(),bytes) == 0 &&
+                 std::memcmp(embedding->data,raw.data()+emb_at,ggml_nbytes(embedding)) == 0, "resident host weights");
++        resident_indices(cache, embedding, expert);
+         const size_t off = 307, n = 65091;
+         require(cache.prefetch({{alias, off, n}}), "resident prefetch");
+         // Reuse the same pinned ring for different bytes before checking the
