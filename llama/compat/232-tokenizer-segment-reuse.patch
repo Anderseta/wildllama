@@ -1,0 +1,842 @@
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 4f4f5ed..b02805f 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -584,6 +584,16 @@ struct llm_tokenizer_bpe_session {
+ 
+     virtual ~llm_tokenizer_bpe_session() = default;
+ 
++    // All segments in a tokenizer session append to the same output. Keep
++    // short split words, never a pointer into a previous temporary split.
++    struct word_entry {
++        std::string word;
++        size_t first = 0;
++        size_t count = 0;
++    };
++    static constexpr size_t word_slots = 256;
++    std::vector<word_entry> segment_words;
++
+     static void append(const llama_token token_id, std::vector<llama_token> & output)  {
+         output.push_back(token_id);
+     }
+@@ -624,24 +634,27 @@ struct llm_tokenizer_bpe_session {
+     virtual void tokenize(const std::string & text, std::vector<llama_token> & output) {
+         auto tok_pre = vocab.get_pre_type();
+ 
+-        std::vector<std::string> word_collection;
++        unicode_word_sequence sequence;
+         if (tok_pre == LLAMA_VOCAB_PRE_TYPE_NEMOTRON_3_5_EMBD) {
+             static const std::string zwnj = "\xe2\x80\x8c";
+             std::string normalized_text = text;
+             replace_all(normalized_text, "[" + zwnj, "[");
+             replace_all(normalized_text, "<" + zwnj, "<");
+-            word_collection = unicode_regex_split(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
++            sequence = unicode_regex_segments(normalized_text, tokenizer.regex_exprs, tokenizer.byte_encode);
+         } else {
+-            word_collection = unicode_regex_split(text, tokenizer.regex_exprs, tokenizer.byte_encode);
++            sequence = unicode_regex_segments(text, tokenizer.regex_exprs, tokenizer.byte_encode);
+         }
+ 
++        std::string scratch;
++        std::vector<std::string> metaspace_words;
+         if (tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT) {
+             // Metaspace pre-tokenizer: a text starts with an escaped space, and each escaped space starts a new word
+             static const std::string space = "\xe2\x96\x81";
+-            std::vector<std::string> words;
+-            for (auto & word : word_collection) {
++            for (size_t length : sequence.lengths) {
++                auto & word = scratch;
++                sequence.next_word(word, length);
+                 if (word.find_first_not_of('\n') == std::string::npos) {
+-                    words.push_back(word);
++                    metaspace_words.push_back(word);
+                     continue;
+                 }
+                 if (word.compare(0, space.size(), space) != 0) {
+@@ -651,27 +664,29 @@ struct llm_tokenizer_bpe_session {
+                 while (start < word.size()) {
+                     size_t end = word.find(space, start + space.size());
+                     end = end == std::string::npos ? word.size() : end;
+-                    words.push_back(word.substr(start, end - start));
++                    metaspace_words.push_back(word.substr(start, end - start));
+                     start = end;
+                 }
+             }
+-            word_collection = std::move(words);
++            sequence = {};
+         }
+ 
+-        // Word bytes are immutable for this split. Output offsets remain valid
+-        // even when appending tokens reallocates the destination.
+-        struct word_entry {
+-            const std::string * word = nullptr;
+-            size_t first = 0;
+-            size_t count = 0;
+-        };
+-        constexpr size_t slots = 256;
+-        std::vector<word_entry> recent(word_collection.size() >= 64 ? slots : 0);
+-        for (const auto & word : word_collection) {
++        const bool metaspace = tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT;
++        const size_t n_words = metaspace ? metaspace_words.size() : sequence.lengths.size();
++        std::vector<word_entry> local_words;
++        if (segment_words.empty() && n_words >= 64) {
++            local_words.resize(word_slots);
++        }
++        auto & recent = segment_words.empty() ? local_words : segment_words;
++        for (size_t wi = 0; wi < n_words; ++wi) {
++            if (!metaspace) {
++                sequence.next_word(scratch, sequence.lengths[wi]);
++            }
++            const auto & word = metaspace ? metaspace_words[wi] : scratch;
+             word_entry * entry = nullptr;
+-            if (!recent.empty() && word.size() <= 64) {
+-                entry = &recent[std::hash<std::string>{}(word) % slots];
+-                if (entry->word && *entry->word == word) {
++            if (!recent.empty() && !word.empty() && word.size() <= 64) {
++                entry = &recent[std::hash<std::string>{}(word) % word_slots];
++                if (entry->word == word) {
+                     if (entry->count == 1) {
+                         output.push_back(output[entry->first]);
+                     } else {
+@@ -778,7 +793,9 @@ struct llm_tokenizer_bpe_session {
+                 }
+             }
+             if (entry) {
+-                *entry = {&word, first, output.size() - first};
++                entry->word = word;
++                entry->first = first;
++                entry->count = output.size() - first;
+             }
+         }
+     }
+@@ -788,12 +805,9 @@ private:
+         if (left == -1 || right == -1) {
+             return;
+         }
+-        std::string left_token  = std::string(symbols[left].text,  symbols[left].n);
+-        std::string right_token = std::string(symbols[right].text, symbols[right].n);
+-
+-        int rank_found = -1;
+-
+-        rank_found = vocab.find_bpe_rank(left_token, right_token);
++        const std::string_view left_token (symbols[left].text,  symbols[left].n);
++        const std::string_view right_token(symbols[right].text, symbols[right].n);
++        const int rank_found = vocab.find_bpe_rank(left_token, right_token);
+ 
+         if (rank_found < 0) {
+             return;
+@@ -2105,14 +2119,52 @@ struct llama_vocab::impl {
+     std::vector<token_data>                      id_to_token;
+ 
+     std::vector<llama_token> cache_special_tokens;
++    bool special_lead[256] = {};
+     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
++    using merge_pair = std::pair<std::string_view, std::string_view>;
+     struct pair_hash {
+-        size_t operator()(const std::pair<std::string, std::string> & p) const {
+-            return std::hash<std::string>{}(p.first) ^  //create some hash for pair
+-                   (std::hash<std::string>{}(p.second) << 1);
++        size_t operator()(const merge_pair & p) const {
++            return std::hash<std::string_view>{}(p.first) ^ (std::hash<std::string_view>{}(p.second) << 1);
+         }
+     };
+-    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;
++    // The GGUF reader can disappear after load. Own all merge strings in a
++    // single immutable allocation and probe it directly with symbol views.
++    std::string merge_bytes;
++    std::unordered_map<merge_pair, int, pair_hash> bpe_ranks;
++
++    void load_bpe_merges(const gguf_context * ctx, int key) {
++        const size_t count = gguf_get_arr_n(ctx, key);
++        if (count > size_t(std::numeric_limits<int>::max())) {
++            throw std::runtime_error("too many BPE merges");
++        }
++        bpe_ranks.clear();
++        merge_bytes.clear();
++        size_t bytes = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const auto length = std::strlen(gguf_get_arr_str(ctx, key, i));
++            if (length > merge_bytes.max_size() - bytes) {
++                throw std::length_error("BPE merge data too large");
++            }
++            bytes += length;
++        }
++        merge_bytes.reserve(bytes);
++        bpe_ranks.reserve(count);
++        for (size_t i = 0; i < count; ++i) {
++            merge_bytes.append(gguf_get_arr_str(ctx, key, i));
++        }
++        size_t start = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const auto length = std::strlen(gguf_get_arr_str(ctx, key, i));
++            const std::string_view row(merge_bytes.data() + start, length);
++            start += length;
++            // Keep the existing handling of leading spaces, malformed
++            // entries and duplicate pairs (first rank wins).
++            const size_t sep = row.find(' ', 1);
++            const auto pair = sep == std::string_view::npos ? merge_pair{} :
++                merge_pair{row.substr(0, sep), row.substr(sep + 1)};
++            bpe_ranks.emplace(pair, (int) i);
++        }
++    }
+ 
+     // set of all tokens that cause "end of generation"
+     std::set<llama_token> special_eog_ids;
+@@ -2288,24 +2340,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     gguf_get_arr_type(ctx, merges_keyidx) != GGUF_TYPE_STRING) {
+                     throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
+                 }
+-                const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+-                bpe_ranks.reserve(n_merges);
+-                for (int i = 0; i < n_merges; i++) {
+-                    const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
+-                    //GGML_ASSERT(unicode_cpts_from_utf8(word).size() > 0);
+-
+-                    std::string first;
+-                    std::string second;
+-
+-                    const char * sep = *word ? strchr(word + 1, ' ') : nullptr;
+-
+-                    if (sep) {
+-                        first.assign(word, sep - word);
+-                        second.assign(sep + 1);
+-                    }
+-
+-                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);
+-                }
++                load_bpe_merges(ctx, merges_keyidx);
+             }
+ 
+             // default special tokens
+@@ -2400,23 +2435,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     gguf_get_arr_type(ctx, merges_keyidx) != GGUF_TYPE_STRING) {
+                     throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
+                 }
+-                const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+-                bpe_ranks.reserve(n_merges);
+-                for (int i = 0; i < n_merges; i++) {
+-                    const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
+-
+-                    std::string first;
+-                    std::string second;
+-
+-                    const char * sep = *word ? strchr(word + 1, ' ') : nullptr;
+-
+-                    if (sep) {
+-                        first.assign(word, sep - word);
+-                        second.assign(sep + 1);
+-                    }
+-
+-                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);
+-                }
++                load_bpe_merges(ctx, merges_keyidx);
+             }
+ 
+             // default special tokens (to be read from GGUF)
+@@ -3392,6 +3411,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         for (llama_token id = 0; id < (llama_token) n_tokens; ++id) {
+             if (id_to_token[id].attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) {
+                 cache_special_tokens.push_back(id);
++                const auto & piece = id_to_token[id].text;
++                if (piece.size() >= 4) {
++                    special_lead[static_cast<unsigned char>(piece[0])] = true;
++                }
+             }
+         }
+ 
+@@ -3616,11 +3639,42 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
+ // #define PRETOKENIZERDEBUG
+ 
+ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
++    // All fragments are slices of this input. A missing four-byte prefix
++    // rules out a marker everywhere, including after earlier splits. Hash
++    // collisions only cost a normal search. Preserve special-token priority,
++    // overlapping strings, strip flags and parsing policy in the exact path.
++    const auto & input = buffer.front().raw_text;
++    const bool filter = cache_special_tokens.size() >= 16 && input.size() >= 512;
++    uint64_t seen[64];
++    const auto bucket = [](const char * p) {
++        uint32_t word;
++        std::memcpy(&word, p, sizeof(word));
++        return (word * 0x9e3779b1u) >> 20;
++    };
++    if (filter) {
++        std::memset(seen, 0, sizeof(seen));
++        for (size_t i = 0; i <= input.size() - 4; ++i) {
++            if (special_lead[static_cast<unsigned char>(input[i])]) {
++                const auto h = bucket(input.data() + i);
++                seen[h >> 6] |= uint64_t(1) << (h & 63);
++            }
++        }
++    }
+     // for each special token
+     for (const llama_token special_id : cache_special_tokens) {
+         const auto & data = vocab.get_token_data(special_id);
+         const auto & text = data.text;
+ 
++        if (text.empty()) {
++            continue; // a zero-width marker cannot advance the input
++        }
++        if (filter && text.size() >= 4) {
++            const auto h = bucket(text.data());
++            if (!(seen[h >> 6] & (uint64_t(1) << (h & 63)))) {
++                continue;
++            }
++        }
++
+         if (!parse_special && (data.attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+             // Ignore control and unknown tokens when parse_special == false
+             continue;
+@@ -3630,7 +3684,10 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+         }
+ 
+         // for each text fragment
+-        std::forward_list<fragment_buffer_variant>::iterator it = buffer.begin();
++        // Keep the predecessor while splitting. Walking from the head for
++        // every marker makes a long conversation quadratic in turn count.
++        auto previous = buffer.before_begin();
++        auto it = buffer.begin();
+         while (it != buffer.end()) {
+             auto & fragment = (*it);
+ 
+@@ -3655,8 +3712,6 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+ #ifdef PRETOKENIZERDEBUG
+                     LLAMA_LOG_WARN("FF: (%ld %ld %ld) '%s'\n", raw_text->length(), raw_text_base_offset, raw_text_base_length, raw_text->substr(raw_text_base_offset, raw_text_base_length).c_str());
+ #endif
+-                    auto source = std::distance(buffer.begin(), it);
+-
+                     // if match is further than base offset
+                     //  then we have some text to the left of it
+                     if (match > raw_text_base_offset) {
+@@ -3665,7 +3720,7 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+                         int64_t left_reminder_length = match - raw_text_base_offset;
+ 
+                         if (data.attr & LLAMA_TOKEN_ATTR_LSTRIP) {
+-                            while (left_reminder_length > 0 && isspace(raw_text[left_reminder_offset + left_reminder_length - 1])) {
++                            while (left_reminder_length > 0 && isspace(static_cast<unsigned char>(raw_text[left_reminder_offset + left_reminder_length - 1]))) {
+                                 left_reminder_length--;
+                             }
+                         }
+@@ -3683,6 +3738,7 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+                     // special token
+                     buffer.emplace_after(it, special_id);
+                     it++;
++                    buffer.erase_after(previous);
+ 
+                     // right
+                     if (match + text.length() < raw_text_base_offset + raw_text_base_length) {
+@@ -3690,27 +3746,24 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+                         int64_t right_reminder_length = raw_text_base_length - ((match - raw_text_base_offset) + text.length());
+ 
+                         if (data.attr & LLAMA_TOKEN_ATTR_RSTRIP) {
+-                            while (right_reminder_length > 0 && isspace(raw_text[right_reminder_offset])) {
++                            while (right_reminder_length > 0 && isspace(static_cast<unsigned char>(raw_text[right_reminder_offset]))) {
+                                 right_reminder_offset++;
+                                 right_reminder_length--;
+                             }
+                         }
+ 
+                         if (right_reminder_length > 0) {
++                            previous = it;
+                             buffer.emplace_after(it, raw_text, right_reminder_offset, right_reminder_length);
+                             it++;
++                        } else {
++                            break;
+                         }
+ 
+ #ifdef PRETOKENIZERDEBUG
+                         LLAMA_LOG_WARN("FR: (%ld %ld) '%s'\n", right_reminder_offset, right_reminder_length, raw_text->substr(right_reminder_offset, right_reminder_length).c_str());
+ #endif
+ 
+-                        if (source == 0) {
+-                            buffer.erase_after(buffer.before_begin());
+-                        } else {
+-                            buffer.erase_after(std::next(buffer.begin(), (source - 1)));
+-                        }
+-
+                         // repeat for the right side
+                         raw_text_base_offset = right_reminder_offset;
+                         raw_text_base_length = right_reminder_length;
+@@ -3719,16 +3772,11 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
+                         LLAMA_LOG_WARN("RR: (%ld %ld) '%s'\n", raw_text_base_offset, raw_text_base_length, raw_text->substr(raw_text_base_offset, raw_text_base_length).c_str());
+ #endif
+                     } else {
+-                        if (source == 0) {
+-                            buffer.erase_after(buffer.before_begin());
+-                        } else {
+-                            buffer.erase_after(std::next(buffer.begin(), (source - 1)));
+-                        }
+                         break;
+                     }
+                 }
+             }
+-            it++;
++            previous = it++;
+         }
+     }
+ }
+@@ -3867,9 +3915,39 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
+                 if (add_special) {
+                     session->append_bos(output);
+                 }
++                // Added-token boundaries are already final. Reuse exact raw
++                // segments within this call only. Views borrow the input and
++                // output offsets survive vector growth. A hash only selects
++                // a candidate, never authorizes a match.
++                struct encoded_segment {
++                    std::string_view text;
++                    size_t first = 0;
++                    size_t count = 0;
++                };
++                const bool segmented = raw_text.size() >= 512 &&
++                    std::next(fragment_buffer.begin()) != fragment_buffer.end() &&
++                    tokenizer_model != "hybriddna" && tokenizer_model != "whitespace";
++                std::vector<encoded_segment> recent(segmented ? 128 : 0);
++                if (segmented) {
++                    session->segment_words.resize(llm_tokenizer_bpe_session::word_slots);
++                }
+                 for (const auto & fragment : fragment_buffer) {
+                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
++                        const bool prepend = metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST &&
++                                             &fragment == &fragment_buffer.front();
++                        std::string_view piece(fragment.raw_text.data() + fragment.offset, fragment.length);
++                        encoded_segment * entry = nullptr;
++                        if (!recent.empty() && !prepend) {
++                            entry = &recent[std::hash<std::string_view>{}(piece) % recent.size()];
++                            if (entry->text == piece) {
++                                const size_t end = output.size();
++                                output.resize(end + entry->count);
++                                std::copy_n(output.begin() + entry->first, entry->count, output.begin() + end);
++                                continue;
++                            }
++                        }
++                        const size_t first = output.size();
++                        std::string text(piece);
+ 
+                         if (escape_whitespaces) {
+                             llama_escape_whitespace(text);
+@@ -3877,8 +3955,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
+ 
+                         // Metaspace prepend_scheme "first": add U+2581 only at the start of the input
+                         static const std::string escaped_space = "\xE2\x96\x81";
+-                        if (metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST &&
+-                            &fragment == &fragment_buffer.front() && text.rfind(escaped_space, 0) != 0) {
++                        if (prepend && text.rfind(escaped_space, 0) != 0) {
+                             text.insert(0, escaped_space);
+                         }
+ 
+@@ -3886,6 +3963,9 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
+                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
+ #endif
+                         session->tokenize(text, output);
++                        if (entry) {
++                            *entry = {piece, first, output.size() - first};
++                        }
+                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
+                         session->append(fragment.token, output);
+                     }
+@@ -4596,7 +4676,7 @@ int llama_vocab::max_token_len() const {
+     return pimpl->max_token_len;
+ }
+ 
+-int llama_vocab::find_bpe_rank(const std::string & token_left, const std::string & token_right) const {
++int llama_vocab::find_bpe_rank(std::string_view token_left, std::string_view token_right) const {
+     GGML_ASSERT(token_left.find(' ')   == std::string::npos);
+     GGML_ASSERT(token_right.find(' ')  == std::string::npos);
+ 
+@@ -4616,7 +4696,8 @@ std::vector<std::string> llama_vocab::get_bpe_merges() const {
+     std::vector<std::string> result(max_rank + 1);
+ 
+     for (const auto & pair : pimpl->bpe_ranks) {
+-        result[pair.second] = pair.first.first + " " + pair.first.second;
++        result[pair.second].append(pair.first.first).push_back(' ');
++        result[pair.second].append(pair.first.second);
+     }
+ 
+     return result;
+diff --git a/src/llama-vocab.h b/src/llama-vocab.h
+index c6f3ac0..30d4978 100644
+--- a/src/llama-vocab.h
++++ b/src/llama-vocab.h
+@@ -3,6 +3,7 @@
+ #include "llama.h"
+ 
+ #include <string>
++#include <string_view>
+ #include <vector>
+ #include <memory>
+ 
+@@ -171,7 +172,7 @@ struct llama_vocab {
+ 
+     int max_token_len() const;
+ 
+-    int find_bpe_rank(const std::string & token_left, const std::string & token_right) const;
++    int find_bpe_rank(std::string_view token_left, std::string_view token_right) const;
+     std::vector<std::string> get_bpe_merges() const;
+ 
+     std::vector<char> get_precompiled_charsmap() const;
+diff --git a/src/unicode.cpp b/src/unicode.cpp
+index 796f8e8..593a783 100644
+--- a/src/unicode.cpp
++++ b/src/unicode.cpp
+@@ -2,6 +2,7 @@
+ #include "unicode-data.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cassert>
+ #include <cstddef>
+ #include <cstdint>
+@@ -154,8 +155,8 @@ static std::vector<unicode_cpt_flags> unicode_cpt_flags_array() {
+     return cpt_flags;
+ }
+ 
+-static std::unordered_map<uint8_t, std::string> unicode_byte_to_utf8_map() {
+-    std::unordered_map<uint8_t, std::string> map;
++static std::array<std::string, 256> unicode_byte_to_utf8_map() {
++    std::array<std::string, 256> map;
+     for (int ch = 0x21; ch <= 0x7E; ++ch) {  // u'!' to u'~'
+         assert(0 <= ch && ch < 256);
+         map[ch] = unicode_cpt_to_utf8(ch);
+@@ -170,7 +171,7 @@ static std::unordered_map<uint8_t, std::string> unicode_byte_to_utf8_map() {
+     }
+     auto n = 0;
+     for (int ch = 0; ch < 256; ++ch) {
+-        if (map.find(ch) == map.end()) {
++        if (map[ch].empty()) {
+             map[ch] = unicode_cpt_to_utf8(256 + n);
+             ++n;
+         }
+@@ -215,31 +216,16 @@ static std::vector<int> unicode_cpt_to_byte_map() {
+     return map;
+ }
+ 
+-static std::vector<std::string> unicode_byte_encoding_process(const std::vector<std::string> & bpe_words) {
+-    std::vector<std::string> bpe_encoded_words;
+-    for (const auto & word : bpe_words) {
+-        std::string text_utf;
+-        auto utf_word =  unicode_cpts_from_utf8(word);
+-        for (size_t i = 0; i < utf_word.size(); ++i) {
+-            text_utf += unicode_cpt_to_utf8(utf_word[i]);
+-        }
+-
+-        std::string encoded_token;
+-        for (char & c : text_utf) {
+-            encoded_token += unicode_byte_to_utf8(c);
+-        }
+-        bpe_encoded_words.emplace_back(encoded_token);
+-    }
+-    return bpe_encoded_words;
++static const std::array<std::string, 256> & byte_pieces() {
++    static const auto pieces = unicode_byte_to_utf8_map();
++    return pieces;
+ }
+ 
+ // GPT2 system regex:  's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+-static std::vector<size_t> unicode_regex_split_custom_gpt2(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_gpt2(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets; // store the offset of each word
+     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -352,12 +338,10 @@ static std::vector<size_t> unicode_regex_split_custom_gpt2(const std::string & t
+ }
+ 
+ // LLAMA3 system regex: "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+-static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_llama3(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets; // store the offset of each word
+     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -492,12 +476,10 @@ static std::vector<size_t> unicode_regex_split_custom_llama3(const std::string &
+     return bpe_offsets;
+ }
+ 
+-static std::vector<size_t> unicode_regex_split_custom_k2_horizon(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_k2_horizon(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets; // store the offset of each word
+     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -640,12 +622,10 @@ static std::vector<size_t> unicode_regex_split_custom_k2_horizon(const std::stri
+ }
+ 
+ // Qwen2 system regex: "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+-static std::vector<size_t> unicode_regex_split_custom_qwen2(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_qwen2(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets; // store the offset of each word
+     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -776,12 +756,10 @@ static std::vector<size_t> unicode_regex_split_custom_qwen2(const std::string &
+ 
+ // Qwen3.5 system regex: "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+ // Compared to Qwen2, letter-runs also consume Unicode combining marks (\p{M}): [\p{L}\p{M}]+ instead of \p{L}+
+-static std::vector<size_t> unicode_regex_split_custom_qwen35(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_qwen35(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets; // store the offset of each word
+     bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -943,12 +921,10 @@ static std::vector<size_t> unicode_regex_split_stl(const std::basic_string<CharT
+ 
+ // K2 system regex patterns (from tokenization_kimi.py):
+ // [\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+-static std::vector<size_t> unicode_regex_split_custom_kimi_k2(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_kimi_k2(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets;
+     bpe_offsets.reserve(offsets.size());
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -1114,12 +1090,10 @@ static std::vector<size_t> unicode_regex_split_custom_kimi_k2(const std::string
+ }
+ 
+ // AFMOE digit handling: splits digits with leading 1-2 based on total length modulo 3
+-static std::vector<size_t> unicode_regex_split_custom_afmoe(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_afmoe(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets;
+     bpe_offsets.reserve(offsets.size());
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -1189,12 +1163,10 @@ static std::vector<size_t> unicode_regex_split_custom_afmoe(const std::string &
+ 
+ // regex: [^\n]+|[\n]+
+ // splits text into runs of non-newline characters and runs of newline characters
+-static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string & text, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom_newlines(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets;
+     bpe_offsets.reserve(offsets.size());
+ 
+-    const auto cpts = unicode_cpts_from_utf8(text);
+-
+     size_t start = 0;
+     for (auto offset : offsets) {
+         const size_t offset_ini = start;
+@@ -1216,40 +1188,40 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
+     return bpe_offsets;
+ }
+ 
+-static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
++static std::vector<size_t> unicode_regex_split_custom(const std::vector<uint32_t> & cpts, const std::string & regex_expr, const std::vector<size_t> & offsets) {
+     std::vector<size_t> bpe_offsets;
+ 
+     if (regex_expr == "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)") {
+-        bpe_offsets = unicode_regex_split_custom_gpt2(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_gpt2(cpts, offsets);
+     } else if (
+             regex_expr == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" ||
+             regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+-        bpe_offsets = unicode_regex_split_custom_llama3(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_llama3(cpts, offsets);
+     } else if (
+            regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+-        bpe_offsets = unicode_regex_split_custom_qwen2(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_qwen2(cpts, offsets);
+     } else if (
+            regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+-        bpe_offsets = unicode_regex_split_custom_qwen35(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_qwen35(cpts, offsets);
+     } else if (
+             regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+         // K2-Horizon: llama3 splitter with marks + ZWNJ/ZWJ inside letter runs
+         // (the generic std::regex fallback cannot parse \p{..} on MSVC)
+-        bpe_offsets = unicode_regex_split_custom_k2_horizon(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_k2_horizon(cpts, offsets);
+     } else if (regex_expr == "\\p{Han}+") {
+         // K2's first pattern - handle all K2 patterns together
+-        bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_kimi_k2(cpts, offsets);
+     } else if (regex_expr == "\\p{AFMoE_digits}") {
+         // AFMOE digit pattern - use custom implementation for proper splitting
+-        bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_afmoe(cpts, offsets);
+     } else if (regex_expr == "[^\\n]+|[\\n]+") {
+-        bpe_offsets = unicode_regex_split_custom_newlines(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_newlines(cpts, offsets);
+     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {
+         // tiny_aya digit grouping pattern from tokenizer.json:
+         //   {"type": "Split", "pattern": {"Regex": "\\d{1,3}(?=(?:\\d{3})*\\b)"}, "behavior": "Isolated"}
+         // Splits digits into groups of 3 from the right (e.g., 1234567 -> 1, 234, 567)
+         // TODO: Revisit this regex, in case there are any subtle tokenization differences with the original regex.
+-        bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
++        bpe_offsets = unicode_regex_split_custom_afmoe(cpts, offsets);
+     }
+ 
+     return bpe_offsets;
+@@ -1420,8 +1392,7 @@ unicode_cpt_flags unicode_cpt_flags_from_utf8(const std::string & utf8) {
+ }
+ 
+ std::string unicode_byte_to_utf8(uint8_t byte) {
+-    static std::unordered_map<uint8_t, std::string> map = unicode_byte_to_utf8_map();
+-    return map.at(byte);
++    return byte_pieces()[byte];
+ }
+ 
+ uint8_t unicode_utf8_to_byte(const std::string & utf8) {
+@@ -1481,7 +1452,7 @@ bool unicode_cpt_is_han(uint32_t cpt) {
+     return false;
+ }
+ 
+-std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode) {
++unicode_word_sequence unicode_regex_segments(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode) {
+     if (text.empty()) {
+         return {};
+     }
+@@ -1516,24 +1487,14 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
+         { unicode_cpt_flags::SYMBOL,      "\\\x24\\\x2B\x3C-\x3E\x5E\x60\\\x7C\\\x7E" }, // $+<=>^`|~
+     };
+ 
+-    // compute collapsed codepoints only if needed by at least one regex
+-    bool need_collapse = false;
+-    for (const auto & regex_expr : regex_exprs) {
+-        // search for unicode categories
+-        for (const auto & ucat : k_ucat_enum) {
+-            if (std::string::npos != regex_expr.find(ucat.first)) {
+-                need_collapse = true;
+-                break;
+-            }
+-        }
+-    }
+-
+-    const auto cpts = unicode_cpts_from_utf8(text);
++    auto cpts = unicode_cpts_from_utf8(text);
+ 
+     // generate a "collapsed" representation of the text, where all codepoints are replaced by a single byte
+     // ref: https://github.com/ggml-org/llama.cpp/pull/6920#issuecomment-2081479935
+     std::string text_collapsed;
+-    if (need_collapse) {
++    // Custom splitters use the decoded codepoints directly. Only the
++    // category-based std::regex fallback needs a collapsed representation.
++    const auto collapse = [&]() {
+         // collapse all unicode categories
+         text_collapsed.resize(cpts.size());
+ 
+@@ -1556,13 +1517,13 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
+                 text_collapsed[i] = (char) 0xD0; // fallback
+             }
+         }
+-    }
++    };
+ 
+     std::vector<size_t> bpe_offsets = { cpts.size() };
+ 
+     for (const auto & regex_expr : regex_exprs) {
+         // first, see if we have an efficient custom regex implementation
+-        auto tmp = unicode_regex_split_custom(text, regex_expr, bpe_offsets);
++        auto tmp = unicode_regex_split_custom(cpts, regex_expr, bpe_offsets);
+ 
+         if (!tmp.empty()) {
+             bpe_offsets = std::move(tmp);
+@@ -1583,6 +1544,9 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
+             const auto cpts_regex = unicode_cpts_from_utf8(regex_expr);
+ 
+             if (use_collapsed) {
++                if (text_collapsed.empty()) {
++                    collapse();
++                }
+                 // sanity-check that the original regex does not contain any non-ASCII characters
+                 for (size_t i = 0; i < cpts_regex.size(); ++i) {
+                     if (cpts_regex[i] >= 128) {
+@@ -1660,21 +1624,40 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
+         }
+     }
+ 
+-    std::vector<std::string> bpe_words;
+-    bpe_words.reserve(bpe_offsets.size()); // reserve memory for the approximate size
++    return { std::move(cpts), std::move(bpe_offsets), 0, byte_encode };
++}
+ 
+-    size_t start = 0;
+-    for (size_t & offset : bpe_offsets) {
+-        bpe_words.emplace_back();
+-        for (size_t i = start; i < start + offset; ++i) {
+-            bpe_words.back() += unicode_cpt_to_utf8(cpts[i]);
++void unicode_word_sequence::next_word(std::string & word, size_t length) {
++    // Resolve byte-level BPE in the destination word. The codepoints
++    // already include replacement characters for malformed UTF-8. Re-encoding
++    // into a temporary word, decoding again and building a second vector is
++    // redundant, and using the original bytes would change malformed input.
++    const auto * pieces = byte_encode ? &byte_pieces() : nullptr;
++    word.clear();
++    if (length > word.capacity()) {
++        word.reserve(length);
++    }
++    const size_t end = position + length;
++    for (; position < end; ++position) {
++        const uint32_t cpt = codepoints[position];
++        if (!pieces) {
++            word += unicode_cpt_to_utf8(cpt);
++        } else if (cpt < 128) {
++            word += (*pieces)[cpt];
++        } else {
++            for (unsigned char b : unicode_cpt_to_utf8(cpt)) {
++                word += (*pieces)[b];
++            }
+         }
+-        start += offset;
+     }
++}
+ 
+-    if (byte_encode) {
+-        return unicode_byte_encoding_process(bpe_words);
++std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode) {
++    auto seq = unicode_regex_segments(text, regex_exprs, byte_encode);
++    std::vector<std::string> bpe_words;
++    bpe_words.reserve(seq.lengths.size());
++    for (size_t length : seq.lengths) {
++        seq.next_word(bpe_words.emplace_back(), length);
+     }
+-
+     return bpe_words;
+ }
+diff --git a/src/unicode.h b/src/unicode.h
+index 29dbfc7..cdb549a 100644
+--- a/src/unicode.h
++++ b/src/unicode.h
+@@ -110,4 +110,16 @@ uint32_t unicode_tolower(uint32_t cpt);
+ 
+ bool unicode_cpt_is_han(uint32_t cpt);
+ 
++// Keep the segmentation, not an owning string per word. The caller can
++// recycle its scratch string as soon as a BPE merge has produced its IDs.
++struct unicode_word_sequence {
++    std::vector<uint32_t> codepoints;
++    std::vector<size_t> lengths;
++    size_t position = 0;
++    bool byte_encode = false;
++
++    void next_word(std::string & word, size_t length);
++};
++
++unicode_word_sequence unicode_regex_segments(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode);
+ std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode = true);
