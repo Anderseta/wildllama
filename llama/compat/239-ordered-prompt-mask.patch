@@ -1,0 +1,92 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index b8a0507..0565f9b 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2401,7 +2401,16 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
+     if constexpr (causal && !swa && !alibi) {
+-        if (n_stream == 1 && ubatch->n_seqs_unq == 1 && n_tps <= 16 && n_kv >= 1024) {
++        if (n_stream == 1 && ubatch->n_seqs_unq == 1 && n_tps == ubatch->n_tokens &&
++                n_tps > 0 && n_kv >= 0 && n_kv <= UINT32_MAX && (n_tps > 16 || n_kv < 1024)) {
++            const auto sequence = ubatch->seq_id[0][0];
++            const auto & cells = v_cells.at(seq_to_stream[sequence]);
++            if (llama_fill_dense_causal_batch<is_2d>(
++                    cells, sequence, ubatch->pos, ubatch->n_tokens, data, uint32_t(n_kv), mask_keep, mask_drop)) {
++                return;
++            }
++        }
++        if (n_stream == 1 && ubatch->n_seqs_unq == 1 && n_tps > 0 && n_tps <= 16 && n_kv >= 1024 && n_kv <= UINT32_MAX) {
+             const auto sequence = ubatch->seq_id[0][0];
+             const auto & cells = v_cells.at(seq_to_stream[sequence]);
+             bool complete = true;
+@@ -2506,7 +2515,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
+                 if (!alibi) {
+                     if (!prev) {
+                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
+-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
++                        if (int64_t(p0) + n_swa + 32 >= seq_pos_min[seq_id]) {
+                             idxs.push_back(j);
+                         }
+                     }
+diff --git a/src/llama-long-context.h b/src/llama-long-context.h
+index 36436bd..fced37f 100644
+--- a/src/llama-long-context.h
++++ b/src/llama-long-context.h
+@@ -51,3 +51,56 @@ bool llama_fill_dense_causal_tail(
+     }
+     return true;
+ }
++
++// In a dense single-sequence prompt the changed positions normally occupy
++// one ordered suffix. Prove that property from the position index. The
++// older prefix can be arbitrarily permuted because it is visible to every
++// query. Holes, other sequences and non-monotone M-RoPE use the general mask.
++template<bool spatial, typename T>
++bool llama_fill_dense_causal_batch(
++        const llama_kv_cells & cells, llama_seq_id sequence, const llama_pos * pos,
++        uint32_t count, T * data, uint32_t width, T keep, T drop) {
++    const uint32_t occupied = cells.used_max_p1();
++    const auto & index = cells.seq_pos_get(sequence);
++    if (!count || occupied > width || occupied != cells.get_used() || index.size() != occupied) {
++        return false;
++    }
++    const auto x = [&](size_t i) { return pos[i + 2*size_t(count)]; };
++    const auto y = [&](size_t i) { return pos[i + count]; };
++    for (uint32_t i = 1; i < count; ++i) {
++        if (pos[i] < pos[i-1] || (spatial && pos[i] == pos[i-1] &&
++                (y(i) < y(i-1) || (y(i) == y(i-1) && x(i) < x(i-1))))) {
++            return false;
++        }
++    }
++    uint32_t visible = occupied;
++    for (auto it = index.rbegin(); it != index.rend() && it->first >= pos[0]; ++it) {
++        // Avoid a long walk for a query far behind the current frontier.
++        if (occupied - visible > uint64_t(count) + 32 || it->second != visible - 1) {
++            return false;
++        }
++        if (spatial && visible < occupied && it->first == cells.pos_get(visible)) {
++            const auto & following = cells.ext_get(visible);
++            if (cells.ext_get(it->second).is_2d_gt(following.x, following.y)) {
++                return false;
++            }
++        }
++        --visible;
++    }
++
++    // From here on the frontier can only advance. No sequence hash maps,
++    // per-cell scratch or copies of the first (usually very wide) row.
++    for (size_t i = 0; i < count; ++i) {
++        while (visible < occupied) {
++            const auto key = cells.pos_get(visible);
++            if (key > pos[i] || (spatial && key == pos[i] && cells.ext_get(visible).is_2d_gt(x(i), y(i)))) {
++                break;
++            }
++            ++visible;
++        }
++        T * row = data + i*width;
++        std::fill_n(row, visible, keep);
++        std::fill(row + visible, row + width, drop);
++    }
++    return true;
++}

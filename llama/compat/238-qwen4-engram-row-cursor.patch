@@ -1,0 +1,234 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 96af22e..b8a0507 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,6 +1,7 @@
+ #include "llama-kv-cache.h"
+ #include "llama-device-mask.h"
+ #include "llama-long-context.h"
++#include "llama-ple-rows.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-io.h"
+@@ -2768,10 +2769,8 @@ bool llama_kv_cache::has_cell_ext() const {
+ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     const uint32_t n_tokens = ubatch.n_tokens;
+ 
+-    res.clear();
+-    res.resize(n_tokens*n, LLAMA_TOKEN_NULL);
+-
+-    if (n == 0) {
++    res.resize(size_t(n_tokens)*n);
++    if (n == 0 || !n_tokens) {
+         return;
+     }
+ 
+@@ -2785,6 +2784,13 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
+     // same for a mixed ubatch
+     const bool by_order = !ubatch.token || ubatch.is_mixed();
+ 
++    if (ubatch.n_seqs_unq == 1) {
++        const llama_seq_id s = ubatch.seq_id[0][0];
++        if (llama_ple_history(v_cells[seq_to_stream[s]], s, ubatch.pos, n_tokens, n, by_order, res.data())) {
++            return;
++        }
++    }
++    std::fill(res.begin(), res.end(), LLAMA_TOKEN_NULL);
+     std::vector<uint32_t> ord; // index among the ubatch tokens of the same seq
+     std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idx;
+ 
+@@ -2827,7 +2833,7 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
+                 continue;
+             }
+ 
+-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
++            res[size_t(i)*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+         }
+     }
+ }
+diff --git a/src/llama-ple-rows.h b/src/llama-ple-rows.h
+new file mode 100644
+index 0000000..59f3d61
+--- /dev/null
++++ b/src/llama-ple-rows.h
+@@ -0,0 +1,82 @@
++#pragma once
++
++#include "llama.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <iterator>
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
++#include <intrin.h>
++#endif
++
++// The PLE divisors are constant over a graph's lifetime. For d > 0,
++// floor((2^64 - 1)/d) underestimates 2^64/d by at most one. Thus the
++// high half of x * reciprocal is floor(x/d) or one less, for all u64 x.
++// The correction fits in 64 bits even at the largest supported d.
++inline uint32_t llama_ple_remainder(uint64_t x, uint32_t d, uint64_t reciprocal) {
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
++    const uint64_t r = x - __umulh(x, reciprocal)*d;
++    return uint32_t(r >= d ? r - d : r);
++#elif defined(__SIZEOF_INT128__)
++    const uint64_t r = x - uint64_t(((unsigned __int128) x * reciprocal) >> 64)*d;
++    return uint32_t(r >= d ? r - d : r);
++#else
++    (void) reciprocal;
++    return uint32_t(x % d);
++#endif
++}
++
++// Resolve the overlapping n-gram windows backwards, starting at the newest
++// cell. The caller guarantees a single sequence. For mixed input the query
++// positions follow token order, including repeats within one picture.
++template<class Cells>
++bool llama_ple_history(const Cells & cells, llama_seq_id seq, const llama_pos * pos, uint32_t count,
++                       uint32_t n, bool by_order, llama_token * out) {
++    if (!count || !n) {
++        return true;
++    }
++    for (uint32_t i = 1; i < count; ++i) {
++        if (by_order ? pos[i] < pos[i-1] : int64_t(pos[i]) != int64_t(pos[i-1]) + 1) {
++            return false;
++        }
++    }
++    const auto & sp = cells.seq_pos_get(seq);
++    auto it = sp.empty() ? sp.end() : std::prev(sp.end());
++    auto lookup = [&](int64_t p) -> llama_token {
++        if (p < 0 || it == sp.end()) {
++            return LLAMA_TOKEN_NULL;
++        }
++        for (unsigned steps = 0; it->first > p; ++steps) {
++            if (it == sp.begin()) {
++                it = sp.end();
++                return LLAMA_TOKEN_NULL;
++            }
++            if (steps == 4) {
++                // Bound the scan for a large position tie or a restored prefix.
++                it = sp.upper_bound({ llama_pos(p), UINT32_MAX });
++                if (it == sp.begin()) {
++                    it = sp.end();
++                    return LLAMA_TOKEN_NULL;
++                }
++            }
++            --it;
++        }
++        return cells.ext_get(it->second).tok;
++    };
++    for (size_t i = count - 1; i > 0; --i) {
++        out[(i + 1)*n - 1] = lookup(pos[i - 1]);
++    }
++    for (uint32_t j = n; j > 0; --j) {
++        out[j - 1] = lookup(int64_t(pos[0]) - (n - j + 1));
++    }
++    if (n == 2) {
++        for (size_t i = 1; i < count; ++i) {
++            out[i*2] = out[i*2 - 1];
++        }
++    } else if (n > 2) {
++        for (size_t i = 1; i < count; ++i) {
++            std::copy_n(out + (i - 1)*n + 1, n - 1, out + i*n);
++        }
++    }
++    return true;
++}
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 38868b0..0817bb2 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,6 +4,7 @@
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ #include "llama-model-ram.h"
++#include "llama-ple-rows.h"
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -126,14 +127,15 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+         qwen4exp_require_nonzero(ml, LLM_KV_PLE_CONV_KERNEL,             hparams.ple_conv_kernel);
+         qwen4exp_require_nonzero(ml, LLM_KV_EMBEDDING_LENGTH_PER_LAYER,  hparams.n_embd_per_layer);
+ 
+-        hparams.ple_n_heads  = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
+         hparams.ple_head_dim = hparams.n_embd_per_layer;
+         if (hparams.ple_ngram_size < 2 || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM) {
+             throw std::runtime_error(format("PLE n-gram size %u is out of range", hparams.ple_ngram_size));
+         }
+-        if (hparams.ple_n_heads == 0 || hparams.ple_n_heads > LLAMA_MAX_PLE_HEADS) {
+-            throw std::runtime_error(format("PLE head count %u is out of range", hparams.ple_n_heads));
++        // Validate before multiplying so a wrapped product cannot pass the bound.
++        if (!hparams.ple_heads_per_ngram || hparams.ple_heads_per_ngram > LLAMA_MAX_PLE_HEADS / (hparams.ple_ngram_size - 1)) {
++            throw std::runtime_error(format("PLE heads per n-gram %u is out of range", hparams.ple_heads_per_ngram));
+         }
++        hparams.ple_n_heads = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
+ 
+         qwen4exp_require_arr_len(ml, LLM_KV_PLE_LAYER_MULTIPLIERS, hparams.ple_ngram_size);
+         qwen4exp_require_arr_len(ml, LLM_KV_PLE_HEAD_OFFSETS,      hparams.ple_n_heads);
+@@ -1431,7 +1433,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
+ public:
+     llm_graph_input_qwen4exp_ple(const llama_model & model, const llama_kv_cache_context * mctx, bool early)
+-        : model(model), mctx(mctx), early(early) {}
++        : model(model), mctx(mctx), early(early) {
++        for (uint32_t h = 0; h < model.hparams.ple_n_heads; ++h) {
++            reciprocal[h] = UINT64_MAX / model.hparams.ple_head_vocab_sizes[h];
++        }
++    }
+     virtual ~llm_graph_input_qwen4exp_ple() = default;
+ 
+     void set_input(const llama_ubatch * ubatch) override;
+@@ -1451,6 +1457,7 @@ public:
+     const bool early;
+ 
+     // scratch, reused across set_input() calls
++    std::array<uint64_t, LLAMA_MAX_PLE_HEADS> reciprocal;
+     std::vector<llama_token> prev;
+     std::vector<int32_t> idx;
+ };
+@@ -1476,7 +1483,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     const int64_t eos      = hparams.ple_eos_token_id;
+     const int64_t n_prev   = n_gram - 1;
+ 
+-    idx.resize(n_heads * n_tokens);
++    const size_t count = size_t(n_heads) * n_tokens;
++    // Write directly into a host input like the other index tensors. A
++    // device-only input still uses the backend upload and reusable scratch.
++    const bool host = ggml_backend_buffer_is_host(rows->buffer) && ggml_is_contiguous(rows);
++    if (!host) {
++        idx.resize(count);
++    }
++    int32_t * const dst = host ? static_cast<int32_t *>(rows->data) : idx.data();
+ 
+     GGML_ASSERT(mctx != nullptr);
+ 
+@@ -1502,8 +1516,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+             const int64_t base = (s - 1) * per_gram;
+             for (int64_t g = 0; g < per_gram; ++g) {
+                 const int64_t h_i = base + g;
+-                idx[i * n_heads + h_i] =
+-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
++                const uint32_t slot = llama_ple_remainder(mixed, hparams.ple_head_vocab_sizes[h_i], reciprocal[h_i]);
++                dst[i * n_heads + h_i] = int32_t(slot + hparams.ple_head_offsets[h_i]);
+             }
+         }
+     }
+@@ -1513,13 +1527,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+ 
+         const bool prefetch = model.can_prefetch.count(ple);
+         if (early) {
+-            model.ram_cache->prefetch_engram_rows(ple, idx.data(), idx.size());
++            model.ram_cache->prefetch_engram_rows(ple, dst, count);
+         } else if (prefetch) {
+-            llama_prefetch_rows(ple, idx.data(), idx.size());
++            llama_prefetch_rows(ple, dst, count);
+         }
+     }
+ 
+-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
++    if (!host) {
++        ggml_backend_tensor_set(rows, dst, 0, count * sizeof(*dst));
++    }
+ }
+ 
+ // Read a conv history out of its own recurrent row and write the new tail back.
